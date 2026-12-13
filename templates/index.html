@@ -53,7 +53,6 @@
     .page-index { color: #00a1d6; font-weight: 700; min-width: 34px; }
     .page-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-    /* 字幕语言多选 */
     .subtitle-box {
       margin-top: 16px; padding-top: 16px; border-top: 1px solid #eee;
     }
@@ -72,7 +71,6 @@
       accent-color: #00a1d6; width: 14px; height: 14px; margin: 0;
     }
 
-    /* 任务卡片 */
     .task-card .progress-header {
       display: flex; justify-content: space-between; align-items: baseline;
       gap: 12px; margin-bottom: 10px;
@@ -105,13 +103,13 @@
 <div class="card" id="parseCard">
   <label for="videoInput">视频链接 / BV 号</label>
   <input type="text" id="videoInput"
-         placeholder="例如：https://www.bilibili.com/video/BV1xx411c7mD/ 或直接填 BV 号">
+         placeholder="BV号、视频链接或 b23.tv / bili2233.cn 短链接均可">
 
   <label for="cookieInput" style="margin-top:16px;">
-    Cookie（高清 / 字幕 / 收藏夹需要）
+    Cookie（高清 / 字幕 / AI 原声翻译 / 收藏夹需要）
   </label>
   <textarea id="cookieInput"
-    placeholder="从浏览器开发者工具复制完整 Cookie，留空则为游客模式（无法获取字幕列表）"></textarea>
+    placeholder="从浏览器开发者工具复制完整 Cookie，留空则为游客模式（无字幕、无 AI 翻译、无收藏夹）"></textarea>
 
   <div class="btn-row">
     <button class="btn-primary" id="parseBtn">解析分 P 列表</button>
@@ -131,7 +129,7 @@
     <button class="btn-download" id="favDownloadBtn" style="margin-top:16px;">
       下载所选收藏视频
     </button>
-    <div class="hint">收藏夹批量下载暂不嵌入字幕；如需字幕，请单独解析对应视频后下载。</div>
+    <div class="hint">收藏夹批量下载暂不嵌入字幕与 AI 翻译音轨；如需，请单独解析对应视频。</div>
     <div class="error hidden" id="favError"></div>
   </div>
 </div>
@@ -141,9 +139,18 @@
   <div class="page-list" id="pageList"></div>
 
   <div class="subtitle-box hidden" id="subtitleSection">
-    <label>字幕语言（可多选，勾选即软嵌入 MP4）</label>
+    <label>字幕语言（可多选，软嵌入 MP4）</label>
     <div class="sub-lang-list" id="subtitleLangList"></div>
     <div class="hint" id="subtitleHint"></div>
+  </div>
+
+  <div class="subtitle-box hidden" id="aiTransSection">
+    <label>AI 原声翻译音轨（可多选，额外音轨嵌入 MP4）</label>
+    <div class="sub-lang-list" id="aiTransLangList"></div>
+    <div class="hint">
+      原声轨始终保留并设为默认。勾选的翻译语言会作为独立音频轨嵌入，
+      播放器中可切换。未支持的视频不会显示此区域。
+    </div>
   </div>
 
   <div class="btn-row" style="margin-top:16px;">
@@ -168,7 +175,6 @@
   let currentPages = [];
   let favFolders = [];
 
-  // ---------- 任务管理 ----------
   const taskCards = new Map();
   const activeTasks = new Set();
   let pollLoopRunning = false;
@@ -211,7 +217,8 @@
       // keep
     } else if (task.status === "running") {
       if (task.stage === "zip") {
-        label.textContent = `${task.bvid} · 打包中 ${Math.round((task.stage_progress || 0) * 100)}%`;
+        label.textContent =
+          `${task.bvid} · 打包中 ${Math.round((task.stage_progress || 0) * 100)}%`;
       } else if (task.current_page != null) {
         const stage = STAGE_TEXT[task.stage] || "下载";
         const sp = Math.round((task.stage_progress || 0) * 100);
@@ -259,7 +266,7 @@
     }
   }
 
-  async function createDownloadTask(bvid, pages, allPages, subtitleLans) {
+  async function createDownloadTask(bvid, pages, allPages, subtitleLans, aiTransLangs) {
     const resp = await fetch("/api/download", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -267,6 +274,7 @@
         bvid, pages, all_pages: allPages,
         cookies: $("cookieInput").value.trim(),
         subtitle_lans: subtitleLans || [],
+        ai_trans_langs: aiTransLangs || [],
       }),
     });
     const data = await resp.json();
@@ -276,13 +284,12 @@
     return data.task_id;
   }
 
-  // ---------- 解析分P + 字幕 ----------
   $("parseBtn").addEventListener("click", async () => {
     const input = $("videoInput").value.trim();
     if (!input) return;
     $("parseError").classList.add("hidden");
     $("parseBtn").disabled = true;
-    $("parseBtn").textContent = "解析中…";
+    $("parseBtn").textContent = "解析中…（首次解析可能较慢）";
 
     try {
       const resp = await fetch("/api/parse", {
@@ -300,6 +307,7 @@
       currentPages = data.pages;
       renderPages(data.pages);
       renderSubtitleOptions(data.pages);
+      renderAiTransOptions(data.pages);
       $("downloadCard").classList.remove("hidden");
     } catch (e) {
       $("parseError").textContent = e.message;
@@ -335,13 +343,6 @@
 
     if (allSubs.length === 0) {
       $("subtitleSection").classList.add("hidden");
-      if ($("cookieInput").value.trim()) {
-        $("subtitleHint").textContent =
-          "未找到字幕轨道（该视频可能没有字幕，或字幕需要登录但 Cookie 不完整）。";
-      } else {
-        $("subtitleHint").textContent =
-          "未提供 Cookie，无法查询字幕列表。如需字幕请填入登录 Cookie 后重新解析。";
-      }
       return;
     }
 
@@ -354,27 +355,49 @@
        </label>`
     ).join("");
 
-    // 默认勾选中文
     const zh = allSubs.find((s) => s.lan === "zh-CN" || s.lan === "zh");
     if (zh) {
       const cb = list.querySelector(`input[value="${zh.lan}"]`);
       if (cb) cb.checked = true;
     }
     updateLangItemStyle();
+  }
 
-    $("subtitleHint").textContent =
-      "勾选的语言会作为独立字幕轨软嵌入 MP4（播放器可切换）。" +
-      "某个分 P 没有所选语言时会自动跳过该语言，其它语言照常嵌入。";
+  function renderAiTransOptions(pages) {
+    const allLangs = [];
+    pages.forEach((p) => {
+      (p.ai_trans_languages || []).forEach((l) => {
+        if (!allLangs.find((x) => x.code === l.code)) allLangs.push(l);
+      });
+    });
+
+    if (allLangs.length === 0) {
+      $("aiTransSection").classList.add("hidden");
+      return;
+    }
+
+    $("aiTransSection").classList.remove("hidden");
+    const list = $("aiTransLangList");
+    list.innerHTML = allLangs.map((l) =>
+      `<label class="sub-lang-item">
+         <input type="checkbox" value="${escapeHtml(l.code)}">
+         <span>${escapeHtml(l.label)}</span>
+       </label>`
+    ).join("");
+    updateLangItemStyle();
   }
 
   function updateLangItemStyle() {
-    document.querySelectorAll("#subtitleLangList .sub-lang-item").forEach((label) => {
+    document.querySelectorAll(
+      "#subtitleLangList .sub-lang-item, #aiTransLangList .sub-lang-item"
+    ).forEach((label) => {
       const cb = label.querySelector("input");
       label.classList.toggle("checked", cb.checked);
     });
   }
 
   $("subtitleLangList").addEventListener("change", updateLangItemStyle);
+  $("aiTransLangList").addEventListener("change", updateLangItemStyle);
 
   $("selectAllBtn").addEventListener("click", () => {
     document.querySelectorAll("#pageList input[type=checkbox]")
@@ -392,10 +415,14 @@
 
     const subtitleLans = [...document.querySelectorAll("#subtitleLangList input:checked")]
       .map((cb) => cb.value);
+    const aiTransLangs = [...document.querySelectorAll("#aiTransLangList input:checked")]
+      .map((cb) => cb.value);
 
     $("downloadBtn").disabled = true;
     try {
-      await createDownloadTask(currentBvid, selected, currentPages, subtitleLans);
+      await createDownloadTask(
+        currentBvid, selected, currentPages, subtitleLans, aiTransLangs
+      );
     } catch (e) {
       alert(e.message);
     } finally {
@@ -403,7 +430,6 @@
     }
   });
 
-  // ---------- 收藏夹 ----------
   function showFavError(msg) {
     $("favError").textContent = msg;
     $("favError").classList.remove("hidden");
@@ -513,7 +539,9 @@
           const data = await resp.json();
           if (!resp.ok) continue;
           const allPages = data.pages;
-          await createDownloadTask(data.bvid, allPages.map((p) => p.page), allPages, []);
+          await createDownloadTask(
+            data.bvid, allPages.map((p) => p.page), allPages, [], []
+          );
         } catch (e) {
           console.warn(`处理 ${bvid} 出错：`, e.message);
         }

@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import shutil
@@ -9,7 +10,7 @@ import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
 
 import requests
 from flask import Flask, jsonify, render_template, request, send_file
@@ -33,7 +34,6 @@ TASK_TTL = 3600
 TASKS = {}
 TASKS_LOCK = threading.Lock()
 
-# B站短链域名白名单（官方会切换，保留双域名兼容）
 SHORT_LINK_HOSTS = {"b23.tv", "bili2233.cn"}
 
 LAN_TO_ISO639 = {
@@ -44,6 +44,100 @@ LAN_TO_ISO639 = {
     "yue": "chi", "fr": "fra", "de": "deu",
     "es": "spa", "ru": "rus",
 }
+
+MIXIN_KEY_ENC_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+    33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+    61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11,
+    36, 20, 34, 44, 52
+]
+WBI_KEYS_CACHE = {"img_key": None, "sub_key": None, "expires_at": 0}
+WBI_KEYS_LOCK = threading.Lock()
+
+
+# ============ WBI 签名 ============
+
+def _get_mixin_key(orig):
+    return "".join(orig[i] for i in MIXIN_KEY_ENC_TAB)[:32]
+
+
+def _fetch_wbi_keys(cookies=None):
+    headers = dict(HEADERS)
+    if cookies:
+        headers["Cookie"] = cookies
+    resp = requests.get(
+        "https://api.bilibili.com/x/web-interface/nav",
+        headers=headers, timeout=10,
+    )
+    data = (resp.json() or {}).get("data") or {}
+    wbi_img = data.get("wbi_img") or {}
+    img_url = wbi_img.get("img_url", "")
+    sub_url = wbi_img.get("sub_url", "")
+    if not img_url or not sub_url:
+        raise RuntimeError("无法获取 WBI 密钥（nav 接口返回异常）")
+    img_key = img_url.rsplit("/", 1)[-1].split(".")[0]
+    sub_key = sub_url.rsplit("/", 1)[-1].split(".")[0]
+    return img_key, sub_key
+
+
+def get_wbi_keys(cookies=None):
+    with WBI_KEYS_LOCK:
+        if WBI_KEYS_CACHE["expires_at"] > time.time() and WBI_KEYS_CACHE["img_key"]:
+            return WBI_KEYS_CACHE["img_key"], WBI_KEYS_CACHE["sub_key"]
+    img_key, sub_key = _fetch_wbi_keys(cookies)
+    with WBI_KEYS_LOCK:
+        WBI_KEYS_CACHE.update({
+            "img_key": img_key, "sub_key": sub_key,
+            "expires_at": time.time() + 3600,
+        })
+    return img_key, sub_key
+
+
+def enc_wbi(params, cookies=None):
+    img_key, sub_key = get_wbi_keys(cookies)
+    mixin_key = _get_mixin_key(img_key + sub_key)
+    params = dict(params)
+    params["wts"] = int(time.time())
+    params = dict(sorted(params.items()))
+    filtered = {}
+    for k, v in params.items():
+        s = str(v)
+        s = "".join(c for c in s if c not in "!'()*")
+        filtered[k] = s
+    query = urlencode(filtered)
+    w_rid = hashlib.md5((query + mixin_key).encode()).hexdigest()
+    filtered["w_rid"] = w_rid
+    return filtered
+
+
+def api_get_wbi(url, params, cookies=None):
+    signed = enc_wbi(params, cookies=cookies)
+    headers = dict(HEADERS)
+    if cookies:
+        headers["Cookie"] = cookies
+    resp = requests.get(url, params=signed, headers=headers, timeout=15)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("code") != 0:
+        raise RuntimeError(data.get("message") or "B站接口返回错误")
+    return data
+
+
+def get_playurl_data(bvid, cid, cookies, cur_language=None):
+    """优先用 WBI 端点，失败时降级到非 WBI 端点"""
+    params = {"bvid": bvid, "cid": cid, "fnval": 16, "fourk": 1, "qn": 127}
+    if cur_language:
+        params["cur_language"] = cur_language
+    try:
+        return api_get_wbi(
+            "https://api.bilibili.com/x/player/wbi/playurl",
+            params, cookies=cookies,
+        )
+    except Exception:
+        return api_get(
+            "https://api.bilibili.com/x/player/playurl",
+            params, cookies=cookies,
+        )
 
 
 # ============ 任务管理 ============
@@ -105,28 +199,27 @@ def public_task_view(t):
 # ============ 通用工具 ============
 
 def is_short_link(text):
-    """判断输入是否为 B 站短链接（b23.tv 或 bili2233.cn）"""
     try:
-        hostname = (urlparse(text).hostname or "").lower()
+        url = text if "://" in text else "https://" + text
+        hostname = (urlparse(url).hostname or "").lower()
         return hostname in SHORT_LINK_HOSTS
     except Exception:
         return False
 
 
 def expand_short_url(short_url, cookies=None, timeout=10):
-    """跟随短链重定向，返回最终落地 URL；失败时返回 None"""
     headers = dict(HEADERS)
     if cookies:
         headers["Cookie"] = cookies
     try:
+        url = short_url if "://" in short_url else "https://" + short_url
         resp = requests.head(
-            short_url, allow_redirects=True, timeout=timeout, headers=headers
+            url, allow_redirects=True, timeout=timeout, headers=headers
         )
-        # 某些短链服务对 HEAD 不友好，退回 GET（仅读 header，不下载 body）
         if resp.status_code >= 400:
             resp.close()
             resp = requests.get(
-                short_url, allow_redirects=True, timeout=timeout,
+                url, allow_redirects=True, timeout=timeout,
                 headers=headers, stream=True,
             )
         final_url = resp.url
@@ -137,30 +230,19 @@ def expand_short_url(short_url, cookies=None, timeout=10):
 
 
 def extract_bvid(text, cookies=None):
-    """
-    从用户输入中提取 BV 号。支持：
-    - 直接 BV 号：BV1xx411c7mD
-    - 完整链接：https://www.bilibili.com/video/BV1xx411c7mD/
-    - 移动端链接：https://m.bilibili.com/video/BV1xx411c7mD.html
-    - b23.tv 短链接：https://b23.tv/abc123
-    - bili2233.cn 短链接：https://bili2233.cn/abc123
-    """
     text = (text or "").strip()
     if not text:
         return None
 
-    # 1. 直接是 BV 号
     if re.fullmatch(r"BV[0-9A-Za-z]{10}", text):
         return text
 
-    # 2. B站短链接：先展开重定向
     if is_short_link(text):
         expanded = expand_short_url(text, cookies=cookies)
         if not expanded:
             return None
         text = expanded
 
-    # 3. 从（可能已展开的）URL 中提取 BV 号
     m = re.search(r"(BV[0-9A-Za-z]{10})", text)
     return m.group(1) if m else None
 
@@ -186,35 +268,90 @@ def pick_best_stream(streams):
     return max(streams, key=lambda x: x["id"])
 
 
-# ============ 字幕列表 ============
+# ============ 字幕 & AI 翻译探测（字段名修正版）============
 
-def _fetch_subtitle_list(bvid, cid, cookies):
-    try:
-        data = api_get(
-            "https://api.bilibili.com/x/player/v2",
-            {"bvid": bvid, "cid": cid},
-            cookies=cookies,
-        )
-    except Exception:
+def _fetch_subtitle_list_with_retry(bvid, cid, cookies, max_retries=3, delay=1.5):
+    last_result = []
+    for attempt in range(max_retries):
+        try:
+            data = api_get_wbi(
+                "https://api.bilibili.com/x/player/wbi/v2",
+                {"bvid": bvid, "cid": cid},
+                cookies=cookies,
+            )
+            subtitle_info = data.get("data", {}).get("subtitle", {}) or {}
+            subtitles = subtitle_info.get("subtitles") or []
+            result = []
+            for s in subtitles:
+                url = s.get("subtitle_url", "")
+                if url.startswith("//"):
+                    url = "https:" + url
+                result.append({
+                    "lan": s.get("lan", ""),
+                    "lan_doc": s.get("lan_doc", ""),
+                    "subtitle_url": url,
+                    "ai_status": s.get("ai_status", 0),
+                })
+            last_result = result
+
+            if len(result) > 1 or attempt == max_retries - 1:
+                return result
+        except Exception:
+            pass
+        time.sleep(delay)
+    return last_result
+
+
+def _fetch_ai_trans_languages_with_retry(bvid, cid, cookies,
+                                         max_retries=2, delay=1.0):
+    """
+    探测某分P支持哪些 AI 原声翻译语言。
+
+    实际返回结构（2024-2025）：
+    {
+      "support": True,
+      "items": [
+        {"lang": "en", "title": "English", "subtitle_lang": "ai-en", ...},
+        {"lang": "ja", "title": "日本語", "subtitle_lang": "ai-ja", ...}
+      ]
+    }
+
+    注意字段名是 lang / title，而非 key / name。
+    """
+    if not cookies:
         return []
+    for attempt in range(max_retries):
+        try:
+            data = get_playurl_data(bvid, cid, cookies, cur_language=None)
+            language_info = data.get("data", {}).get("language") or {}
+            if not language_info.get("support"):
+                return []
+            items = language_info.get("items") or []
+            if items:
+                result = []
+                for it in items:
+                    # 优先 lang / title，同时兼容其他可能的字段名
+                    code = it.get("lang") or it.get("key") or it.get("lan") or ""
+                    label = (
+                        it.get("title") or it.get("name")
+                        or it.get("lan_doc") or code
+                    )
+                    subtitle_lang = it.get("subtitle_lang") or ""
+                    if code:
+                        result.append({
+                            "code": code,
+                            "label": label,
+                            "subtitle_lang": subtitle_lang,
+                        })
+                if result:
+                    return result
+        except Exception:
+            pass
+        time.sleep(delay)
+    return []
 
-    subtitle_info = data.get("data", {}).get("subtitle", {}) or {}
-    subtitles = subtitle_info.get("subtitles") or []
-    result = []
-    for s in subtitles:
-        url = s.get("subtitle_url", "")
-        if url.startswith("//"):
-            url = "https:" + url
-        result.append({
-            "lan": s.get("lan", ""),
-            "lan_doc": s.get("lan_doc", ""),
-            "subtitle_url": url,
-            "ai_status": s.get("ai_status", 0),
-        })
-    return result
 
-
-def get_pages(bvid, cookies=None, fetch_subtitles=True):
+def get_pages(bvid, cookies=None, fetch_subtitles=True, fetch_ai_trans=True):
     data = api_get(
         "https://api.bilibili.com/x/web-interface/view",
         {"bvid": bvid},
@@ -222,23 +359,42 @@ def get_pages(bvid, cookies=None, fetch_subtitles=True):
     )
     raw_pages = data["data"]["pages"]
     pages = [
-        {"cid": p["cid"], "page": p["page"], "title": p["part"] or f"P{p['page']}",
-         "subtitles": []}
+        {"cid": p["cid"], "page": p["page"],
+         "title": p["part"] or f"P{p['page']}",
+         "subtitles": [], "ai_trans_languages": []}
         for p in raw_pages
     ]
 
-    if fetch_subtitles and cookies:
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            future_map = {
-                executor.submit(_fetch_subtitle_list, bvid, p["cid"], cookies): p
-                for p in pages
-            }
-            for future in as_completed(future_map):
-                p = future_map[future]
-                try:
-                    p["subtitles"] = future.result()
-                except Exception:
-                    p["subtitles"] = []
+    if cookies:
+        if fetch_subtitles:
+            with ThreadPoolExecutor(max_workers=5) as executor:
+                future_map = {
+                    executor.submit(
+                        _fetch_subtitle_list_with_retry, bvid, p["cid"], cookies
+                    ): p
+                    for p in pages
+                }
+                for future in as_completed(future_map):
+                    p = future_map[future]
+                    try:
+                        p["subtitles"] = future.result()
+                    except Exception:
+                        p["subtitles"] = []
+
+        if fetch_ai_trans:
+            with ThreadPoolExecutor(max_workers=5) as executor:
+                future_map = {
+                    executor.submit(
+                        _fetch_ai_trans_languages_with_retry, bvid, p["cid"], cookies
+                    ): p
+                    for p in pages
+                }
+                for future in as_completed(future_map):
+                    p = future_map[future]
+                    try:
+                        p["ai_trans_languages"] = future.result()
+                    except Exception:
+                        p["ai_trans_languages"] = []
 
     return pages
 
@@ -296,27 +452,47 @@ def _set_stage(tid, page_index, total_pages, stage, stage_progress, start_w, end
 
 
 def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
-                      total_pages, subtitle_lans=None):
+                      total_pages, subtitle_lans=None, ai_trans_langs=None):
     cid = page_info["cid"]
     page = page_info["page"]
     title = sanitize_filename(page_info["title"])
     safe_name = f"P{page}_{title}.mp4"
     output_path = out_dir / safe_name
 
-    stream_data = api_get(
-        "https://api.bilibili.com/x/player/playurl",
-        {"bvid": bvid, "cid": cid, "fnval": 16, "fourk": 1, "qn": 127},
-        cookies=cookies,
-    )
+    # ---------- 1. 原声流 ----------
+    stream_data = get_playurl_data(bvid, cid, cookies)
     dash = stream_data["data"].get("dash")
     if not dash:
         raise RuntimeError(f"P{page} 未返回 DASH 流，可能是旧格式或需要登录。")
-
     video_stream = pick_best_stream(dash["video"])
-    audio_stream = max(dash["audio"], key=lambda x: x.get("bandwidth", 0))
+    original_audio = max(dash["audio"], key=lambda x: x.get("bandwidth", 0))
 
+    # ---------- 2. 翻译音轨 ----------
+    # ai_trans_langs 里是 lang 代码（"en"、"ja"），直接作为 cur_language
+    translated_audios = []
+    if ai_trans_langs:
+        for lang_code in ai_trans_langs:
+            try:
+                trans_data = get_playurl_data(bvid, cid, cookies,
+                                              cur_language=lang_code)
+                t_dash = trans_data["data"].get("dash")
+                if not t_dash or not t_dash.get("audio"):
+                    continue
+                t_audio = max(t_dash["audio"],
+                              key=lambda x: x.get("bandwidth", 0))
+                if t_audio["baseUrl"] == original_audio["baseUrl"]:
+                    continue
+                translated_audios.append((t_audio, lang_code))
+            except Exception:
+                continue
+
+    # ---------- 3. 下载各轨 ----------
     tmp_video = out_dir / f".{safe_name}.video.m4s"
-    tmp_audio = out_dir / f".{safe_name}.audio.m4s"
+    tmp_original_audio = out_dir / f".{safe_name}.audio.orig.m4s"
+    translated_tmp = [
+        (out_dir / f".{safe_name}.audio.{lang}.m4s", lang)
+        for _, lang in translated_audios
+    ]
     subtitle_srt_paths = []
 
     try:
@@ -325,11 +501,26 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
             video_stream["baseUrl"], tmp_video, cookies,
             lambda p: _set_stage(tid, page_index, total_pages, "video", p, 0.0, 0.45),
         )
-        _set_stage(tid, page_index, total_pages, "audio", 0.0, 0.45, 0.90)
+
+        _set_stage(tid, page_index, total_pages, "audio", 0.0, 0.45, 0.60)
         download_stream_with_progress(
-            audio_stream["baseUrl"], tmp_audio, cookies,
-            lambda p: _set_stage(tid, page_index, total_pages, "audio", p, 0.45, 0.90),
+            original_audio["baseUrl"], tmp_original_audio, cookies,
+            lambda p: _set_stage(tid, page_index, total_pages, "audio", p, 0.45, 0.60),
         )
+
+        n_trans = len(translated_audios)
+        for i, ((t_audio, _), (tmp_path, _)) in enumerate(
+            zip(translated_audios, translated_tmp)
+        ):
+            s_w = 0.60 + 0.30 * i / n_trans
+            e_w = 0.60 + 0.30 * (i + 1) / n_trans
+            _set_stage(tid, page_index, total_pages, "audio", 0.0, s_w, e_w)
+            download_stream_with_progress(
+                t_audio["baseUrl"], tmp_path, cookies,
+                lambda p, s=s_w, e=e_w: _set_stage(
+                    tid, page_index, total_pages, "audio", p, s, e
+                ),
+            )
 
         if subtitle_lans:
             subs = page_info.get("subtitles") or []
@@ -344,21 +535,34 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
                 except Exception:
                     srt_path.unlink(missing_ok=True)
 
+        # ---------- 4. FFmpeg 合并 ----------
         _set_stage(tid, page_index, total_pages, "merge", 0.0, 0.90, 1.0)
-        cmd = ["ffmpeg", "-y", "-i", str(tmp_video), "-i", str(tmp_audio)]
+        cmd = ["ffmpeg", "-y", "-i", str(tmp_video), "-i", str(tmp_original_audio)]
+        for tmp_path, _ in translated_tmp:
+            cmd.extend(["-i", str(tmp_path)])
         for srt_path, _ in subtitle_srt_paths:
             cmd.extend(["-i", str(srt_path)])
 
         cmd.extend(["-map", "0:v", "-map", "1:a"])
+        for i in range(len(translated_tmp)):
+            cmd.extend(["-map", f"{i + 2}:a"])
+        sub_offset = 2 + len(translated_tmp)
         for i in range(len(subtitle_srt_paths)):
-            cmd.extend(["-map", f"{i + 2}:s"])
+            cmd.extend(["-map", f"{sub_offset + i}:s"])
 
         cmd.extend(["-c:v", "copy", "-c:a", "copy"])
         if subtitle_srt_paths:
             cmd.extend(["-c:s", "mov_text"])
-            for i, (_, lan) in enumerate(subtitle_srt_paths):
-                iso = LAN_TO_ISO639.get(lan, "und")
-                cmd.extend([f"-metadata:s:s:{i}", f"language={iso}"])
+
+        cmd.extend(["-disposition:a:0", "default"])
+
+        for i, (_, lang_code) in enumerate(translated_tmp):
+            iso = LAN_TO_ISO639.get(lang_code, lang_code[:3].lower())
+            cmd.extend([f"-metadata:s:a:{i + 1}", f"language={iso}"])
+
+        for i, (_, lan) in enumerate(subtitle_srt_paths):
+            iso = LAN_TO_ISO639.get(lan, "und")
+            cmd.extend([f"-metadata:s:s:{i}", f"language={iso}"])
 
         cmd.extend(["-movflags", "+faststart", str(output_path)])
 
@@ -372,14 +576,17 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
 
     finally:
         tmp_video.unlink(missing_ok=True)
-        tmp_audio.unlink(missing_ok=True)
+        tmp_original_audio.unlink(missing_ok=True)
+        for tmp_path, _ in translated_tmp:
+            tmp_path.unlink(missing_ok=True)
         for srt_path, _ in subtitle_srt_paths:
             srt_path.unlink(missing_ok=True)
 
     return output_path
 
 
-def run_download_task(tid, bvid, targets, cookies, subtitle_lans=None):
+def run_download_task(tid, bvid, targets, cookies,
+                      subtitle_lans=None, ai_trans_langs=None):
     work_dir = Path(tempfile.mkdtemp(dir=DOWNLOAD_ROOT))
     update_task(tid, status="running", work_dir=str(work_dir))
     completed = []
@@ -393,11 +600,13 @@ def run_download_task(tid, bvid, targets, cookies, subtitle_lans=None):
                 current_title=page_info["title"],
             )
             out = download_one_page(
-                tid, bvid, page_info, work_dir, cookies,
-                i, total_pages, subtitle_lans=subtitle_lans,
+                tid, bvid, page_info, work_dir, cookies, i, total_pages,
+                subtitle_lans=subtitle_lans,
+                ai_trans_langs=ai_trans_langs,
             )
             completed.append(out)
-            update_task(tid, completed_pages=i + 1, files=[f.name for f in completed])
+            update_task(tid, completed_pages=i + 1,
+                        files=[f.name for f in completed])
 
         if len(completed) == 1:
             final_path = completed[0]
@@ -498,7 +707,10 @@ def api_parse():
         }), 400
 
     try:
-        pages = get_pages(bvid, cookies=cookies, fetch_subtitles=True)
+        pages = get_pages(
+            bvid, cookies=cookies,
+            fetch_subtitles=True, fetch_ai_trans=True,
+        )
     except Exception as e:
         return jsonify({"error": f"解析失败：{e}"}), 502
 
@@ -513,12 +725,15 @@ def api_download_start():
     all_pages = payload.get("all_pages") or []
     cookies = (payload.get("cookies") or "").strip() or None
     subtitle_lans = payload.get("subtitle_lans") or []
+    ai_trans_langs = payload.get("ai_trans_langs") or []
 
     if not bvid or not selected_pages or not all_pages:
         return jsonify({"error": "缺少参数。"}), 400
 
     if not isinstance(subtitle_lans, list):
         subtitle_lans = [subtitle_lans]
+    if not isinstance(ai_trans_langs, list):
+        ai_trans_langs = [ai_trans_langs]
 
     page_map = {p["page"]: p for p in all_pages}
     targets = [page_map[n] for n in selected_pages if n in page_map]
@@ -530,7 +745,8 @@ def api_download_start():
     tid = new_task(bvid, len(targets))
     threading.Thread(
         target=run_download_task,
-        args=(tid, bvid, targets, cookies, subtitle_lans or None),
+        args=(tid, bvid, targets, cookies,
+              subtitle_lans or None, ai_trans_langs or None),
         daemon=True,
     ).start()
 
