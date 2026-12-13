@@ -29,11 +29,13 @@ HEADERS = {
 DOWNLOAD_ROOT = Path("downloads").resolve()
 DOWNLOAD_ROOT.mkdir(exist_ok=True)
 
-TASK_TTL = 3600  # 任务完成后保留 1 小时
+TASK_TTL = 3600
 TASKS = {}
 TASKS_LOCK = threading.Lock()
 
-# B站 lan 代码 → MP4 字幕轨道 ISO 639-2 语言元数据
+# B站短链域名白名单（官方会切换，保留双域名兼容）
+SHORT_LINK_HOSTS = {"b23.tv", "bili2233.cn"}
+
 LAN_TO_ISO639 = {
     "zh-CN": "chi", "zh-Hans": "chi", "zh": "chi",
     "zh-Hant": "chi", "zh-TW": "chi", "zh-HK": "chi",
@@ -102,17 +104,17 @@ def public_task_view(t):
 
 # ============ 通用工具 ============
 
-def is_b23_short_link(text):
-    """判断输入是否为 b23.tv 短链接"""
+def is_short_link(text):
+    """判断输入是否为 B 站短链接（b23.tv 或 bili2233.cn）"""
     try:
         hostname = (urlparse(text).hostname or "").lower()
-        return hostname == "b23.tv"
+        return hostname in SHORT_LINK_HOSTS
     except Exception:
         return False
 
 
-def expand_b23_url(short_url, cookies=None, timeout=10):
-    """跟随 b23.tv 重定向，返回最终落地 URL；失败时返回 None"""
+def expand_short_url(short_url, cookies=None, timeout=10):
+    """跟随短链重定向，返回最终落地 URL；失败时返回 None"""
     headers = dict(HEADERS)
     if cookies:
         headers["Cookie"] = cookies
@@ -140,7 +142,8 @@ def extract_bvid(text, cookies=None):
     - 直接 BV 号：BV1xx411c7mD
     - 完整链接：https://www.bilibili.com/video/BV1xx411c7mD/
     - 移动端链接：https://m.bilibili.com/video/BV1xx411c7mD.html
-    - b23.tv 短链接：https://b23.tv/abc123（会先跟随重定向展开）
+    - b23.tv 短链接：https://b23.tv/abc123
+    - bili2233.cn 短链接：https://bili2233.cn/abc123
     """
     text = (text or "").strip()
     if not text:
@@ -150,9 +153,9 @@ def extract_bvid(text, cookies=None):
     if re.fullmatch(r"BV[0-9A-Za-z]{10}", text):
         return text
 
-    # 2. b23.tv 短链接：先展开重定向
-    if is_b23_short_link(text):
-        expanded = expand_b23_url(text, cookies=cookies)
+    # 2. B站短链接：先展开重定向
+    if is_short_link(text):
+        expanded = expand_short_url(text, cookies=cookies)
         if not expanded:
             return None
         text = expanded
@@ -186,7 +189,6 @@ def pick_best_stream(streams):
 # ============ 字幕列表 ============
 
 def _fetch_subtitle_list(bvid, cid, cookies):
-    """查询单个分P的字幕轨道列表；失败时返回空列表，不阻塞解析。"""
     try:
         data = api_get(
             "https://api.bilibili.com/x/player/v2",
@@ -301,7 +303,6 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
     safe_name = f"P{page}_{title}.mp4"
     output_path = out_dir / safe_name
 
-    # 1. 取流
     stream_data = api_get(
         "https://api.bilibili.com/x/player/playurl",
         {"bvid": bvid, "cid": cid, "fnval": 16, "fourk": 1, "qn": 127},
@@ -316,10 +317,9 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
 
     tmp_video = out_dir / f".{safe_name}.video.m4s"
     tmp_audio = out_dir / f".{safe_name}.audio.m4s"
-    subtitle_srt_paths = []  # [(Path, lan_code)]
+    subtitle_srt_paths = []
 
     try:
-        # 2. 下载音视频轨
         _set_stage(tid, page_index, total_pages, "video", 0.0, 0.0, 0.45)
         download_stream_with_progress(
             video_stream["baseUrl"], tmp_video, cookies,
@@ -331,7 +331,6 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
             lambda p: _set_stage(tid, page_index, total_pages, "audio", p, 0.45, 0.90),
         )
 
-        # 3. 下载所有选中语言的字幕；当前分P没有该语言时静默跳过
         if subtitle_lans:
             subs = page_info.get("subtitles") or []
             for lan in subtitle_lans:
@@ -345,7 +344,6 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
                 except Exception:
                     srt_path.unlink(missing_ok=True)
 
-        # 4. 合并
         _set_stage(tid, page_index, total_pages, "merge", 0.0, 0.90, 1.0)
         cmd = ["ffmpeg", "-y", "-i", str(tmp_video), "-i", str(tmp_audio)]
         for srt_path, _ in subtitle_srt_paths:
@@ -496,7 +494,7 @@ def api_parse():
     bvid = extract_bvid(raw_input, cookies=cookies)
     if not bvid:
         return jsonify({
-            "error": "未识别到有效的 BV 号、视频链接或 b23 短链接。"
+            "error": "未识别到有效的 BV 号、视频链接或 B站短链接（b23.tv / bili2233.cn）。"
         }), 400
 
     try:
@@ -597,5 +595,4 @@ def api_favorites_items():
 
 
 if __name__ == "__main__":
-    # use_reloader=False 避免热重载打断后台下载线程
     app.run(host="0.0.0.0", port=5000, debug=True, use_reloader=False)
