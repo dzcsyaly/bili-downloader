@@ -38,6 +38,8 @@
       transition: background .15s; margin-top: 14px; border: none; cursor: pointer;
     }
     .btn-download:hover, a.btn-download:hover { background: #2db14e; }
+    .btn-danger { background: #888; color: #fff; padding: 6px 14px; font-size: 12px; }
+    .btn-danger:hover { background: #666; }
     .hint { font-size: 12px; color: #888; margin-top: 6px; line-height: 1.5; }
     .error { color: #e53935; font-size: 13px; margin-top: 10px; white-space: pre-wrap; }
     .hidden { display: none !important; }
@@ -94,22 +96,52 @@
     }
     .task-card.done .progress-fill { background: linear-gradient(90deg, #34c759, #6ee7a0); }
     .task-card.error .progress-fill { background: #e53935; }
+
+    #loginCard { background: #f0f9ff; }
+    #qrBox img { display: block; margin: 0 auto; }
   </style>
 </head>
 <body>
 
 <h1>🎬 B站视频下载器</h1>
 
+<!-- 扫码登录区 -->
+<div class="card" id="loginCard">
+  <div id="loginGuest">
+    <label>扫码登录 B 站（Cookie 将保存在服务端，有效期 7 天）</label>
+    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+      <button class="btn-primary" id="qrBtn" style="margin:0;">生成登录二维码</button>
+      <span class="hint" id="qrHint" style="margin-top:0;"></span>
+    </div>
+    <div id="qrBox" class="hidden" style="margin-top:16px;text-align:center;">
+      <img id="qrImg" style="width:180px;height:180px;border-radius:8px;border:1px solid #ddd;">
+      <div class="hint" style="margin-top:8px;">请用 B 站手机 App 扫码并确认登录</div>
+    </div>
+    <div class="hint" style="margin-top:10px;">
+      也可以跳过登录，在下方手动粘贴 Cookie 使用；登录后可获取高清画质、字幕、AI 翻译与收藏夹。
+    </div>
+  </div>
+  <div id="loginUser" class="hidden">
+    <label>已登录</label>
+    <div style="display:flex;align-items:center;gap:12px;margin-top:6px;">
+      <span id="loginUname" style="font-weight:600;color:#00a1d6;"></span>
+      <button class="btn-danger" id="logoutBtn">退出登录</button>
+    </div>
+    <div class="hint">Cookie 存储在服务端，有效期 7 天，无需重复扫码。</div>
+  </div>
+</div>
+
+<!-- 解析 / 收藏夹 -->
 <div class="card" id="parseCard">
   <label for="videoInput">视频链接 / BV 号</label>
   <input type="text" id="videoInput"
          placeholder="BV号、视频链接或 b23.tv / bili2233.cn 短链接均可">
 
   <label for="cookieInput" style="margin-top:16px;">
-    Cookie（高清 / 字幕 / AI 原声翻译 / 收藏夹需要）
+    手动 Cookie（可选，未扫码登录时使用）
   </label>
   <textarea id="cookieInput"
-    placeholder="从浏览器开发者工具复制完整 Cookie，留空则为游客模式（无字幕、无 AI 翻译、无收藏夹）"></textarea>
+    placeholder="未扫码时可在此粘贴完整 Cookie；扫码登录后此项可留空"></textarea>
 
   <div class="btn-row">
     <button class="btn-primary" id="parseBtn">解析分 P 列表</button>
@@ -134,6 +166,7 @@
   </div>
 </div>
 
+<!-- 分P / 字幕 / AI 翻译选择 -->
 <div class="card hidden" id="downloadCard">
   <label>选择要下载的分 P（可多选）</label>
   <div class="page-list" id="pageList"></div>
@@ -175,6 +208,124 @@
   let currentPages = [];
   let favFolders = [];
 
+  // ========== 会话管理 ==========
+  let sessionId = localStorage.getItem("bili_session_id") || "";
+
+  function authHeaders() {
+    const h = { "Content-Type": "application/json" };
+    if (sessionId) h["X-Session-Id"] = sessionId;
+    return h;
+  }
+
+  async function checkSession() {
+    if (!sessionId) { showLoginGuest(); return; }
+    try {
+      const resp = await fetch("/api/session", {
+        headers: { "X-Session-Id": sessionId },
+      });
+      const data = await resp.json();
+      if (data.logged_in) {
+        $("loginUname").textContent = data.uname || "已登录用户";
+        $("loginGuest").classList.add("hidden");
+        $("loginUser").classList.remove("hidden");
+        return;
+      }
+    } catch (e) { /* ignore */ }
+    localStorage.removeItem("bili_session_id");
+    sessionId = "";
+    showLoginGuest();
+  }
+
+  function showLoginGuest() {
+    $("loginGuest").classList.remove("hidden");
+    $("loginUser").classList.add("hidden");
+    $("qrBox").classList.add("hidden");
+  }
+
+  // ---------- 生成二维码 ----------
+  let qrPollTimer = null;
+
+  $("qrBtn").addEventListener("click", async () => {
+    $("qrBtn").disabled = true;
+    $("qrBtn").textContent = "生成中…";
+    $("qrHint").textContent = "";
+    $("qrBox").classList.add("hidden");
+
+    try {
+      const resp = await fetch("/api/qr/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || "生成失败");
+
+      $("qrImg").src = data.image_base64;
+      $("qrBox").classList.remove("hidden");
+      $("qrHint").textContent = "二维码有效期约 3 分钟，请尽快扫码。";
+
+      startQrPolling(data.qrcode_key);
+    } catch (e) {
+      $("qrHint").textContent = e.message;
+    } finally {
+      $("qrBtn").disabled = false;
+      $("qrBtn").textContent = "生成登录二维码";
+    }
+  });
+
+  function startQrPolling(qrcodeKey) {
+    if (qrPollTimer) clearInterval(qrPollTimer);
+    qrPollTimer = setInterval(async () => {
+      try {
+        const resp = await fetch("/api/qr/poll", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ qrcode_key: qrcodeKey }),
+        });
+        const data = await resp.json();
+
+        if (data.status === "success") {
+          clearInterval(qrPollTimer);
+          qrPollTimer = null;
+          sessionId = data.session_id;
+          localStorage.setItem("bili_session_id", sessionId);
+          $("qrBox").classList.add("hidden");
+          $("qrHint").textContent = "登录成功！";
+          setTimeout(() => {
+            $("loginUname").textContent = data.uname || "已登录用户";
+            $("loginGuest").classList.add("hidden");
+            $("loginUser").classList.remove("hidden");
+          }, 400);
+        } else if (data.status === "scanned") {
+          $("qrHint").textContent = "已扫码，请在手机上确认登录。";
+        } else if (data.status === "expired") {
+          clearInterval(qrPollTimer);
+          qrPollTimer = null;
+          $("qrHint").textContent = "二维码已过期，请重新生成。";
+          $("qrBox").classList.add("hidden");
+        }
+        // waiting / unknown 继续轮询
+      } catch (e) {
+        clearInterval(qrPollTimer);
+        qrPollTimer = null;
+      }
+    }, 2000);
+  }
+
+  // ---------- 退出登录 ----------
+  $("logoutBtn").addEventListener("click", async () => {
+    try {
+      await fetch("/api/logout", {
+        method: "POST",
+        headers: { "X-Session-Id": sessionId },
+      });
+    } catch (e) { /* ignore */ }
+    sessionId = "";
+    localStorage.removeItem("bili_session_id");
+    showLoginGuest();
+  });
+
+  // ========== 任务管理 ==========
   const taskCards = new Map();
   const activeTasks = new Set();
   let pollLoopRunning = false;
@@ -269,7 +420,7 @@
   async function createDownloadTask(bvid, pages, allPages, subtitleLans, aiTransLangs) {
     const resp = await fetch("/api/download", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders(),
       body: JSON.stringify({
         bvid, pages, all_pages: allPages,
         cookies: $("cookieInput").value.trim(),
@@ -284,6 +435,7 @@
     return data.task_id;
   }
 
+  // ========== 解析 ==========
   $("parseBtn").addEventListener("click", async () => {
     const input = $("videoInput").value.trim();
     if (!input) return;
@@ -294,7 +446,7 @@
     try {
       const resp = await fetch("/api/parse", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders(),
         body: JSON.stringify({
           input,
           cookies: $("cookieInput").value.trim(),
@@ -430,14 +582,13 @@
     }
   });
 
+  // ========== 收藏夹 ==========
   function showFavError(msg) {
     $("favError").textContent = msg;
     $("favError").classList.remove("hidden");
   }
 
   $("favBtn").addEventListener("click", async () => {
-    const cookies = $("cookieInput").value.trim();
-    if (!cookies) { showFavError("读取收藏夹需要提供登录 Cookie。"); return; }
     $("favError").classList.add("hidden");
     $("favBtn").disabled = true;
     $("favBtn").textContent = "读取中…";
@@ -445,8 +596,8 @@
     try {
       const resp = await fetch("/api/favorites", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cookies }),
+        headers: authHeaders(),
+        body: JSON.stringify({ cookies: $("cookieInput").value.trim() }),
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || "读取失败");
@@ -476,9 +627,10 @@
     try {
       const resp = await fetch("/api/favorites/items", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders(),
         body: JSON.stringify({
-          media_id: mediaId, cookies: $("cookieInput").value.trim(),
+          media_id: mediaId,
+          cookies: $("cookieInput").value.trim(),
         }),
       });
       const data = await resp.json();
@@ -531,9 +683,10 @@
         try {
           const resp = await fetch("/api/parse", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: authHeaders(),
             body: JSON.stringify({
-              input: bvid, cookies: $("cookieInput").value.trim(),
+              input: bvid,
+              cookies: $("cookieInput").value.trim(),
             }),
           });
           const data = await resp.json();
@@ -551,6 +704,9 @@
       $("favDownloadBtn").textContent = "下载所选收藏视频";
     }
   });
+
+  // ========== 初始化 ==========
+  checkSession();
 </script>
 </body>
 </html>

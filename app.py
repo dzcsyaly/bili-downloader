@@ -1,6 +1,9 @@
+import base64
 import hashlib
+import io
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse, urlencode
 
+import qrcode
 import requests
 from flask import Flask, jsonify, render_template, request, send_file
 
@@ -53,6 +57,12 @@ MIXIN_KEY_ENC_TAB = [
 ]
 WBI_KEYS_CACHE = {"img_key": None, "sub_key": None, "expires_at": 0}
 WBI_KEYS_LOCK = threading.Lock()
+
+# ============ 服务端会话存储（Cookie）============
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
+SESSION_META = {}
+SESSION_TTL = 7 * 24 * 3600  # 7 天过期
 
 
 # ============ WBI 签名 ============
@@ -124,7 +134,6 @@ def api_get_wbi(url, params, cookies=None):
 
 
 def get_playurl_data(bvid, cid, cookies, cur_language=None):
-    """优先用 WBI 端点，失败时降级到非 WBI 端点"""
     params = {"bvid": bvid, "cid": cid, "fnval": 16, "fourk": 1, "qn": 127}
     if cur_language:
         params["cur_language"] = cur_language
@@ -138,6 +147,49 @@ def get_playurl_data(bvid, cid, cookies, cur_language=None):
             "https://api.bilibili.com/x/player/playurl",
             params, cookies=cookies,
         )
+
+
+# ============ 服务端会话管理 ============
+
+def get_session_cookie(request_obj):
+    sid = request_obj.headers.get("X-Session-Id", "")
+    if not sid:
+        payload = request_obj.get_json(silent=True) or {}
+        sid = payload.get("session_id", "")
+    if not sid:
+        return None, None
+    with SESSIONS_LOCK:
+        cookie = SESSIONS.get(sid)
+        meta = SESSION_META.get(sid)
+        if cookie and meta:
+            if time.time() - meta["created_at"] > SESSION_TTL:
+                SESSIONS.pop(sid, None)
+                SESSION_META.pop(sid, None)
+                return None, None
+            meta["last_seen"] = time.time()
+            return cookie, meta
+    return None, None
+
+
+def resolve_cookies(request_obj, payload):
+    """优先服务端会话，其次请求体中的手动 Cookie"""
+    cookie, _ = get_session_cookie(request_obj)
+    if cookie:
+        return cookie, "session"
+    manual = (payload.get("cookies") or "").strip() or None
+    return manual, "manual" if manual else "none"
+
+
+def cleanup_sessions():
+    now = time.time()
+    with SESSIONS_LOCK:
+        expired = [
+            sid for sid, meta in SESSION_META.items()
+            if now - meta["created_at"] > SESSION_TTL
+        ]
+        for sid in expired:
+            SESSIONS.pop(sid, None)
+            SESSION_META.pop(sid, None)
 
 
 # ============ 任务管理 ============
@@ -182,6 +234,7 @@ def cleanup_tasks():
         wd = t.get("work_dir")
         if wd:
             shutil.rmtree(wd, ignore_errors=True)
+    cleanup_sessions()
 
 
 def public_task_view(t):
@@ -268,7 +321,7 @@ def pick_best_stream(streams):
     return max(streams, key=lambda x: x["id"])
 
 
-# ============ 字幕 & AI 翻译探测（字段名修正版）============
+# ============ 字幕 & AI 翻译探测 ============
 
 def _fetch_subtitle_list_with_retry(bvid, cid, cookies, max_retries=3, delay=1.5):
     last_result = []
@@ -305,18 +358,8 @@ def _fetch_subtitle_list_with_retry(bvid, cid, cookies, max_retries=3, delay=1.5
 def _fetch_ai_trans_languages_with_retry(bvid, cid, cookies,
                                          max_retries=2, delay=1.0):
     """
-    探测某分P支持哪些 AI 原声翻译语言。
-
-    实际返回结构（2024-2025）：
-    {
-      "support": True,
-      "items": [
-        {"lang": "en", "title": "English", "subtitle_lang": "ai-en", ...},
-        {"lang": "ja", "title": "日本語", "subtitle_lang": "ai-ja", ...}
-      ]
-    }
-
-    注意字段名是 lang / title，而非 key / name。
+    探测 AI 原声翻译语言列表。
+    实际返回字段是 lang / title，而非 key / name。
     """
     if not cookies:
         return []
@@ -330,7 +373,6 @@ def _fetch_ai_trans_languages_with_retry(bvid, cid, cookies,
             if items:
                 result = []
                 for it in items:
-                    # 优先 lang / title，同时兼容其他可能的字段名
                     code = it.get("lang") or it.get("key") or it.get("lan") or ""
                     label = (
                         it.get("title") or it.get("name")
@@ -459,7 +501,6 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
     safe_name = f"P{page}_{title}.mp4"
     output_path = out_dir / safe_name
 
-    # ---------- 1. 原声流 ----------
     stream_data = get_playurl_data(bvid, cid, cookies)
     dash = stream_data["data"].get("dash")
     if not dash:
@@ -467,8 +508,6 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
     video_stream = pick_best_stream(dash["video"])
     original_audio = max(dash["audio"], key=lambda x: x.get("bandwidth", 0))
 
-    # ---------- 2. 翻译音轨 ----------
-    # ai_trans_langs 里是 lang 代码（"en"、"ja"），直接作为 cur_language
     translated_audios = []
     if ai_trans_langs:
         for lang_code in ai_trans_langs:
@@ -486,7 +525,6 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
             except Exception:
                 continue
 
-    # ---------- 3. 下载各轨 ----------
     tmp_video = out_dir / f".{safe_name}.video.m4s"
     tmp_original_audio = out_dir / f".{safe_name}.audio.orig.m4s"
     translated_tmp = [
@@ -535,7 +573,6 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
                 except Exception:
                     srt_path.unlink(missing_ok=True)
 
-        # ---------- 4. FFmpeg 合并 ----------
         _set_stage(tid, page_index, total_pages, "merge", 0.0, 0.90, 1.0)
         cmd = ["ffmpeg", "-y", "-i", str(tmp_video), "-i", str(tmp_original_audio)]
         for tmp_path, _ in translated_tmp:
@@ -687,18 +724,157 @@ def get_fav_items(media_id, cookies, max_items=500):
     return items
 
 
-# ============ 路由 ============
+# ============ 路由：页面 ============
 
 @app.route("/")
 def index():
     return render_template("index.html")
 
 
+# ============ 路由：二维码登录 ============
+
+@app.route("/api/qr/generate", methods=["POST"])
+def api_qr_generate():
+    try:
+        resp = requests.get(
+            "https://passport.bilibili.com/x/passport-login/web/qrcode/generate",
+            headers=HEADERS, timeout=15,
+        )
+        data = resp.json()
+        if data.get("code") != 0:
+            return jsonify({"error": data.get("message", "生成二维码失败")}), 502
+        qr_data = data["data"]
+        url = qr_data["url"]
+        qrcode_key = qr_data["qrcode_key"]
+
+        qr = qrcode.QRCode(box_size=8, border=2)
+        qr.add_data(url)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        img_b64 = base64.b64encode(buf.getvalue()).decode()
+
+        return jsonify({
+            "qrcode_key": qrcode_key,
+            "image_base64": f"data:image/png;base64,{img_b64}",
+        })
+    except Exception as e:
+        return jsonify({"error": f"生成二维码失败：{e}"}), 502
+
+
+@app.route("/api/qr/poll", methods=["POST"])
+def api_qr_poll():
+    payload = request.get_json(silent=True) or {}
+    qrcode_key = (payload.get("qrcode_key") or "").strip()
+    if not qrcode_key:
+        return jsonify({"error": "缺少 qrcode_key"}), 400
+
+    try:
+        resp = requests.get(
+            "https://passport.bilibili.com/x/passport-login/web/qrcode/poll",
+            params={"qrcode_key": qrcode_key},
+            headers=HEADERS, timeout=15, allow_redirects=False,
+        )
+        data = resp.json()
+        inner = data.get("data", {}) or {}
+        status_code = inner.get("code", -1)
+
+        if status_code != 0:
+            status_map = {
+                86101: "waiting",
+                86090: "scanned",
+                86038: "expired",
+            }
+            return jsonify({
+                "status": status_map.get(status_code, "unknown"),
+                "message": inner.get("message", ""),
+            })
+
+        # 登录成功：提取 Cookie
+        cookie_dict = resp.cookies.get_dict()
+        if not cookie_dict.get("SESSDATA"):
+            raw_cookies = resp.headers.get("Set-Cookie", "")
+            for part in raw_cookies.split(";"):
+                part = part.strip()
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    cookie_dict.setdefault(k.strip(), v.strip())
+
+        sessdata = cookie_dict.get("SESSDATA", "")
+        bili_jct = cookie_dict.get("bili_jct", "")
+        dede_user_id = cookie_dict.get("DedeUserID", "")
+
+        if not sessdata:
+            return jsonify({"error": "登录成功但未提取到 SESSDATA，请重试。"}), 502
+
+        cookie_str = (
+            f"SESSDATA={sessdata}; bili_jct={bili_jct}; DedeUserID={dede_user_id}"
+        )
+
+        uname = ""
+        try:
+            nav_resp = requests.get(
+                "https://api.bilibili.com/x/web-interface/nav",
+                headers={**HEADERS, "Cookie": cookie_str}, timeout=10,
+            )
+            nav_data = nav_resp.json()
+            if nav_data.get("data", {}).get("isLogin"):
+                uname = nav_data["data"].get("uname", "")
+        except Exception:
+            pass
+
+        sid = secrets.token_urlsafe(32)
+        now = time.time()
+        with SESSIONS_LOCK:
+            SESSIONS[sid] = cookie_str
+            SESSION_META[sid] = {
+                "created_at": now,
+                "last_seen": now,
+                "uname": uname,
+            }
+
+        return jsonify({
+            "status": "success",
+            "session_id": sid,
+            "uname": uname,
+        })
+    except Exception as e:
+        return jsonify({"error": f"轮询失败：{e}"}), 502
+
+
+@app.route("/api/session", methods=["GET"])
+def api_session_info():
+    cookie, meta = get_session_cookie(request)
+    if not cookie:
+        return jsonify({"logged_in": False})
+    return jsonify({
+        "logged_in": True,
+        "uname": meta.get("uname", ""),
+        "created_at": meta.get("created_at"),
+    })
+
+
+@app.route("/api/logout", methods=["POST"])
+def api_logout():
+    sid = request.headers.get("X-Session-Id", "")
+    if not sid:
+        payload = request.get_json(silent=True) or {}
+        sid = payload.get("session_id", "")
+    if sid:
+        with SESSIONS_LOCK:
+            SESSIONS.pop(sid, None)
+            SESSION_META.pop(sid, None)
+    return jsonify({"ok": True})
+
+
+# ============ 路由：解析 / 下载 / 任务 ============
+
 @app.route("/api/parse", methods=["POST"])
 def api_parse():
     payload = request.get_json(silent=True) or {}
     raw_input = (payload.get("input") or "").strip()
-    cookies = (payload.get("cookies") or "").strip() or None
+    cookies, source = resolve_cookies(request, payload)
 
     bvid = extract_bvid(raw_input, cookies=cookies)
     if not bvid:
@@ -714,7 +890,7 @@ def api_parse():
     except Exception as e:
         return jsonify({"error": f"解析失败：{e}"}), 502
 
-    return jsonify({"bvid": bvid, "pages": pages})
+    return jsonify({"bvid": bvid, "pages": pages, "cookie_source": source})
 
 
 @app.route("/api/download", methods=["POST"])
@@ -723,7 +899,7 @@ def api_download_start():
     bvid = (payload.get("bvid") or "").strip()
     selected_pages = payload.get("pages") or []
     all_pages = payload.get("all_pages") or []
-    cookies = (payload.get("cookies") or "").strip() or None
+    cookies, _ = resolve_cookies(request, payload)
     subtitle_lans = payload.get("subtitle_lans") or []
     ai_trans_langs = payload.get("ai_trans_langs") or []
 
@@ -778,16 +954,18 @@ def api_task_download(tid):
     )
 
 
+# ============ 路由：收藏夹 ============
+
 @app.route("/api/favorites", methods=["POST"])
 def api_favorites():
     payload = request.get_json(silent=True) or {}
-    cookies = (payload.get("cookies") or "").strip()
+    cookies, _ = resolve_cookies(request, payload)
     if not cookies:
-        return jsonify({"error": "读取收藏夹需要提供登录 Cookie。"}), 400
+        return jsonify({"error": "读取收藏夹需要登录，请扫码或粘贴 Cookie。"}), 400
     mid = parse_cookie_mid(cookies)
     if not mid:
         return jsonify({
-            "error": "Cookie 中未找到 DedeUserID，请确认粘贴的是完整登录 Cookie。"
+            "error": "Cookie 中未找到 DedeUserID，请确认登录或粘贴完整 Cookie。"
         }), 400
     try:
         folders = get_fav_folders(mid, cookies)
@@ -799,10 +977,10 @@ def api_favorites():
 @app.route("/api/favorites/items", methods=["POST"])
 def api_favorites_items():
     payload = request.get_json(silent=True) or {}
-    cookies = (payload.get("cookies") or "").strip()
+    cookies, _ = resolve_cookies(request, payload)
     media_id = payload.get("media_id")
     if not cookies or not media_id:
-        return jsonify({"error": "缺少 Cookie 或 media_id。"}), 400
+        return jsonify({"error": "缺少登录状态或 media_id。"}), 400
     try:
         items = get_fav_items(int(media_id), cookies)
     except Exception as e:
