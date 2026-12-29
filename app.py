@@ -34,6 +34,9 @@ HEADERS = {
 DOWNLOAD_ROOT = Path("downloads").resolve()
 DOWNLOAD_ROOT.mkdir(exist_ok=True)
 
+# 可用环境变量 FFMPEG_BIN 指定 ffmpeg 可执行文件路径（例如 Termux 中指向其他构建）
+FFMPEG_BIN = (os.environ.get("FFMPEG_BIN") or "ffmpeg").strip()
+
 TASK_TTL = 3600
 TASKS = {}
 TASKS_LOCK = threading.Lock()
@@ -470,21 +473,107 @@ def download_subtitle_srt(subtitle_url, dest_path, cookies=None):
 
 # ============ 视频下载 ============
 
-def download_stream_with_progress(url, dest, cookies, progress_cb):
+STREAM_CHUNK_SIZE = 64 * 1024
+STREAM_MAX_STALLED_ATTEMPTS = 6
+STREAM_MAX_ATTEMPTS = 10000
+STREAM_RETRY_BASE_DELAY = 1.0
+STREAM_RETRY_MAX_DELAY = 8.0
+CONTENT_RANGE_RE = re.compile(r"bytes\s+(\d+)-(\d+)/(\d+|\*)")
+
+
+def download_stream_with_progress(url, dest, cookies, progress_cb,
+                                  max_stalled_attempts=STREAM_MAX_STALLED_ATTEMPTS,
+                                  max_attempts=STREAM_MAX_ATTEMPTS):
+    """下载单个 DASH 流；连接中断时按已写入的字节数用 Range 续传。"""
     headers = dict(HEADERS)
     if cookies:
         headers["Cookie"] = cookies
-    with requests.get(url, headers=headers, stream=True, timeout=(10, 60)) as r:
-        r.raise_for_status()
-        total = int(r.headers.get("Content-Length") or 0)
-        downloaded = 0
-        with open(dest, "wb") as f:
-            for chunk in r.iter_content(chunk_size=256 * 1024):
-                if chunk:
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if total > 0:
-                        progress_cb(min(1.0, downloaded / total))
+    dest = Path(dest)
+    total = 0
+    last_error = None
+    stalled_attempts = 0
+
+    for attempt in range(max_attempts):
+        downloaded = dest.stat().st_size if dest.exists() else 0
+        if total and downloaded >= total:
+            progress_cb(1.0)
+            return
+
+        attempt_start = downloaded
+        req_headers = dict(headers)
+        if downloaded > 0:
+            req_headers["Range"] = f"bytes={downloaded}-"
+
+        try:
+            with requests.get(
+                url, headers=req_headers, stream=True, timeout=(15, 60)
+            ) as r:
+                if r.status_code == 416 and downloaded > 0:
+                    # Range 超出文件长度：要么已下完，要么续传位置不可用
+                    m = re.match(r"bytes\s+\*/(\d+)",
+                                 r.headers.get("Content-Range", ""))
+                    if m and downloaded >= int(m.group(1)):
+                        total = int(m.group(1))
+                        progress_cb(1.0)
+                        return
+                    dest.unlink(missing_ok=True)
+                    raise RuntimeError("服务器拒绝了续传请求")
+
+                r.raise_for_status()
+
+                if r.status_code == 206:
+                    m = CONTENT_RANGE_RE.match(
+                        r.headers.get("Content-Range", ""))
+                    if not m or int(m.group(1)) != downloaded:
+                        dest.unlink(missing_ok=True)
+                        raise RuntimeError("续传区间不匹配，将从头重新下载")
+                    if m.group(3) != "*":
+                        total = int(m.group(3))
+                else:
+                    # 200：完整内容（首次下载，或服务器忽略了 Range）
+                    if downloaded > 0:
+                        downloaded = 0
+                        dest.unlink(missing_ok=True)
+                    length = r.headers.get("Content-Length", "")
+                    if length.isdigit():
+                        total = int(length)
+
+                mode = "ab" if downloaded > 0 else "wb"
+                with open(dest, mode) as f:
+                    for chunk in r.iter_content(chunk_size=STREAM_CHUNK_SIZE):
+                        if chunk:
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            if total > 0:
+                                progress_cb(min(1.0, downloaded / total))
+
+            if total > 0 and downloaded < total:
+                raise RuntimeError(
+                    f"连接提前中断：已下载 {downloaded}/{total} 字节"
+                )
+            if total == 0:
+                progress_cb(1.0)
+            return
+        except Exception as e:
+            last_error = e
+            after = dest.stat().st_size if dest.exists() else 0
+            if after > attempt_start:
+                # 本次尝试有进展：短延迟后继续续传
+                stalled_attempts = 0
+                delay = 0.2
+            else:
+                stalled_attempts += 1
+                if stalled_attempts >= max_stalled_attempts:
+                    break
+                delay = min(
+                    STREAM_RETRY_MAX_DELAY,
+                    STREAM_RETRY_BASE_DELAY * (2 ** (stalled_attempts - 1)),
+                )
+            time.sleep(delay)
+
+    raise RuntimeError(
+        f"下载失败（尝试 {attempt + 1} 次，连续 {stalled_attempts} 次无进展）：{last_error}"
+    ) from last_error
 
 
 def _set_stage(tid, page_index, total_pages, stage, stage_progress, start_w, end_w):
@@ -574,7 +663,7 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
                     srt_path.unlink(missing_ok=True)
 
         _set_stage(tid, page_index, total_pages, "merge", 0.0, 0.90, 1.0)
-        cmd = ["ffmpeg", "-y", "-i", str(tmp_video), "-i", str(tmp_original_audio)]
+        cmd = [FFMPEG_BIN, "-y", "-i", str(tmp_video), "-i", str(tmp_original_audio)]
         for tmp_path, _ in translated_tmp:
             cmd.extend(["-i", str(tmp_path)])
         for srt_path, _ in subtitle_srt_paths:
@@ -606,9 +695,22 @@ def download_one_page(tid, bvid, page_info, out_dir, cookies, page_index,
         try:
             subprocess.run(cmd, check=True, capture_output=True, timeout=1800)
         except FileNotFoundError:
-            raise RuntimeError("未找到 ffmpeg，请先安装并加入 PATH。")
+            raise RuntimeError(
+                f"未找到 ffmpeg（命令：{FFMPEG_BIN}），请先安装并加入 PATH，"
+                "或用环境变量 FFMPEG_BIN 指定可执行文件路径。"
+            )
         except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"ffmpeg 合并失败：{e.stderr.decode(errors='ignore')[:500]}")
+            err_text = (e.stderr or b"").decode(errors="ignore")
+            hint = ""
+            if "CANNOT LINK EXECUTABLE" in err_text or (
+                "library" in err_text and "not found" in err_text
+            ):
+                hint = (
+                    "\n提示：Termux 中通常是 ffmpeg 与 libjxl 等依赖版本不一致，"
+                    "请在 Termux 执行 pkg update && pkg upgrade -y；"
+                    "如仍失败，再执行 pkg install -y --reinstall libjxl ffmpeg。"
+                )
+            raise RuntimeError(f"ffmpeg 合并失败：{err_text[:500]}{hint}")
         _set_stage(tid, page_index, total_pages, "merge", 1.0, 0.90, 1.0)
 
     finally:

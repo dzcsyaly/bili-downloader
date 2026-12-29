@@ -17,6 +17,7 @@
 | AI 原声翻译音轨 | 探测视频支持的 AI 翻译语言（如英语、日语），可多选嵌入为独立音频轨，原声轨保持默认 |
 | WBI 签名 | 自动获取并缓存 WBI 密钥，字幕、playurl、AI 翻译请求均走签名端点，避免静默降级 |
 | 无损合并 | 使用 FFmpeg `-c:v copy -c:a copy` 直接封装音视频，不重新编码 |
+| 断点续传 | 音视频流下载中途断线时，按已落盘字节用 Range 续传；有进展就继续，连续 6 次无进展才报错 |
 | 自动清理 | 任务完成 1 小时后自动清理工作目录 |
 
 ---
@@ -57,6 +58,14 @@ brew install ffmpeg
 ```bash
 sudo apt install ffmpeg
 ```
+
+**Android（Termux）**：
+```bash
+pkg update && pkg upgrade -y
+pkg install -y ffmpeg
+```
+
+> 如果 Termux 中运行 `ffmpeg` 报 `CANNOT LINK EXECUTABLE ... library "libjxl.so.0.13" not found`，是 ffmpeg 与本机 `libjxl` 等依赖包版本不一致。执行 `pkg update && pkg upgrade -y`，仍不行再执行 `pkg install -y --reinstall libjxl ffmpeg`；可用 `apt policy ffmpeg libjxl` 确认两者来自官方 `termux-main` 源且为最新版本。也可以用环境变量 `FFMPEG_BIN=/path/to/ffmpeg` 指定其他可用的 ffmpeg。
 
 验证：
 ```bash
@@ -220,7 +229,6 @@ bili-downloader/
 - 下载进度 SSE / WebSocket 推送（替代轮询）
 - 收藏夹批量下载时按视频分别选择字幕与翻译语言
 - 视频清晰度选择（`qn` 参数暴露到前端）
-- 下载断点续传
 - 支持旧格式视频（`durl` 而非 `dash`）
 - AI 翻译音轨与原声轨的响度归一化（`loudnorm` 滤镜）
 - 字幕导出为独立 `.srt` 文件（与 MP4 并列）
